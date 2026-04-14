@@ -50,6 +50,73 @@ export declare const enum TimeEnums {
 
 
 const emptyScores_ = [0, 0] as const
+const fuzzyScoreResult_ = [0, 0] as [number, number]
+
+/**
+ * Fuzzy match: checks whether all characters of `term` appear in `str` in order.
+ * Returns the matched character indices in `str`, or null if no match.
+ * Prefers word-boundary matches and consecutive matches.
+ */
+const fuzzyMatchIndices_ = (term: string, str: string): number[] | null => {
+  const termLower = term.toLowerCase(), strLower = str.toLowerCase()
+  const termLen = termLower.length, strLen = strLower.length
+  if (termLen === 0) { return [] }
+  if (termLen > strLen) { return null }
+  // Quick check: all chars of term exist in str
+  let qi = 0
+  for (let si = 0; si < strLen && qi < termLen; si++) {
+    if (strLower[si] === termLower[qi]) { qi++ }
+  }
+  if (qi < termLen) { return null }
+  // Greedy match preferring word boundaries and consecutive chars
+  const indices: number[] = []
+  let ti = 0
+  // First pass: try to match at word boundaries
+  const boundaryIndices: number[] = []
+  let bti = 0
+  for (let si = 0; si < strLen && bti < termLen; si++) {
+    if (strLower[si] === termLower[bti]) {
+      const prevCh = si > 0 ? str.charCodeAt(si - 1) : 0
+      const curCh = str.charCodeAt(si)
+      const prevIsAlnum = (prevCh >= 48 && prevCh <= 57) || (prevCh >= 65 && prevCh <= 90) || (prevCh >= 97 && prevCh <= 122)
+      const isCamel = curCh >= 65 && curCh <= 90 && prevCh >= 97 && prevCh <= 122
+      const isStart = si === 0 || !prevIsAlnum || isCamel
+      if (isStart) {
+        boundaryIndices.push(si)
+        bti++
+      }
+    }
+  }
+  if (bti === termLen) {
+    return boundaryIndices
+  }
+  // Second pass: greedy sequential match
+  ti = 0
+  for (let si = 0; si < strLen && ti < termLen; si++) {
+    if (strLower[si] === termLower[ti]) {
+      indices.push(si)
+      ti++
+    }
+  }
+  return ti === termLen ? indices : null
+}
+
+/** Compute a fuzzy match quality score (0 to ~0.5, lower than exact match) */
+const fuzzyScore_ = (indices: number[], strLen: number): number => {
+  if (indices.length === 0) { return 0 }
+  let consecutive = 0, boundaryBonus = 0
+  for (let i = 0; i < indices.length; i++) {
+    if (i > 0 && indices[i] === indices[i - 1] + 1) { consecutive++ }
+    if (indices[i] === 0 || indices[i] > 0) {
+      // bonus for early positions
+      boundaryBonus += 1 / (1 + indices[i])
+    }
+  }
+  const coverage = indices.length / strLen
+  const consecutiveRatio = indices.length > 1 ? consecutive / (indices.length - 1) : 0
+  // Max ~0.5 to keep fuzzy below exact match score
+  return Math.min(0.5, (coverage * 0.3 + consecutiveRatio * 0.4 + boundaryBonus / indices.length * 0.3))
+}
 let tabsInNormal: boolean | null = null
 let cachedTabs_: readonly WritableTabEx[] | null = null
 let tabType_ = TabCacheType.none
@@ -200,8 +267,13 @@ export const RegExpCache_ = {
 }
 
 export const match2_ = (s1: string, s2: string): boolean => {
-  for (let word of RegExpCache_.parts_) {
-    if (!(word.test(s1) || word.test(s2))) { return false; }
+  for (let i = 0; i < RegExpCache_.parts_.length; i++) {
+    const word = RegExpCache_.parts_[i]
+    if (!(word.test(s1) || word.test(s2))) {
+      // Fall back to fuzzy match
+      const term = queryTerms[i]
+      if (!(fuzzyMatchIndices_(term, s1) || fuzzyMatchIndices_(term, s2))) { return false }
+    }
   }
   return true;
 }
@@ -230,7 +302,15 @@ const normalizeDifference_ = (a: number, b: number): number => a < b ? a / b : b
 const scoreTerm_ = (term: number, str: string): readonly [number, number] => {
   let count = 0, score = 0;
   count = str.split(RegExpCache_.parts_[term]).length;
-  if (count < 1) { return emptyScores_ }
+  if (count < 2) {
+    // No exact/substring match — try fuzzy
+    const indices = fuzzyMatchIndices_(queryTerms[term], str)
+    if (!indices || indices.length === 0) { return emptyScores_ }
+    const fs = fuzzyScore_(indices, str.length)
+    fuzzyScoreResult_[0] = fs
+    fuzzyScoreResult_[1] = indices.length
+    return fuzzyScoreResult_
+  }
   score = RankingEnums.anywhere;
   if (RegExpCache_.starts_[term].test(str)) {
     score += RankingEnums.startOfWord;
@@ -329,9 +409,19 @@ const getMatchRanges = (str: string): number[] => {
   for (let i = 0, len = queryTerms.length; i < len; i++) {
     let index = 0, textPosition = 0, matchedEnd: number;
     const splits = str.split(RegExpCache_.parts_[i]), last = splits.length - 1, tl = queryTerms[i].length;
-    for (; index < last; index++, textPosition = matchedEnd) {
-      matchedEnd = (textPosition += splits[index].length) + tl;
-      ranges.push([textPosition, matchedEnd]);
+    if (last > 0) {
+      for (; index < last; index++, textPosition = matchedEnd) {
+        matchedEnd = (textPosition += splits[index].length) + tl;
+        ranges.push([textPosition, matchedEnd]);
+      }
+    } else {
+      // No exact match — try fuzzy and highlight each matched character
+      const indices = fuzzyMatchIndices_(queryTerms[i], str)
+      if (indices) {
+        for (const idx of indices) {
+          ranges.push([idx, idx + 1])
+        }
+      }
     }
   }
   if (ranges.length === 0) { return ranges as never[]; }
